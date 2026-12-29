@@ -33,8 +33,8 @@ var osOpenFile = os.OpenFile
 type TaskParams struct {
 	ID          string            `json:"id,omitempty" description:"task ID"`
 	Name        string            `json:"name" description:"task name (required)"`
-	Schedule    string            `json:"schedule,omitempty" description:"cron expression for recurring execution (e.g. '*/5 * * * *', '@hourly'). Omit when using run_at for a one-shot task or to create an on-demand task triggered via run_task."`
-	RunAt       *string           `json:"run_at,omitempty" description:"absolute RFC 3339 timestamp for one-shot execution. Normalize to UTC; mutually exclusive with schedule."`
+	Schedule    string            `json:"schedule,omitempty" description:"cron expression for recurring execution (e.g. '*/5 * * * *', '@hourly')."`
+	RunAt       *string           `json:"run_at,omitempty" description:"RFC 3339 timestamp for a one-shot task. Mutually exclusive with schedule. One-shots are active immediately and cannot be edited."`
 	Type        string            `json:"type,omitempty" description:"task type: 'shell_command', 'AI', or 'http'"`
 	Command     string            `json:"command,omitempty" description:"shell command to execute (required for shell_command tasks)"`
 	URL         string            `json:"url,omitempty" description:"URL to request (required for http tasks)"`
@@ -42,7 +42,7 @@ type TaskParams struct {
 	Headers     map[string]string `json:"headers,omitempty" description:"HTTP request headers for http tasks"`
 	Body        string            `json:"body,omitempty" description:"HTTP request body for http tasks"`
 	Description string            `json:"description,omitempty" description:"task description"`
-	Enabled     bool              `json:"enabled,omitempty" description:"whether the task is enabled (defaults to false; set to true to activate immediately)"`
+	Enabled     bool              `json:"enabled,omitempty" description:"whether a recurring or on-demand task is enabled (default false). Ignored for one-shots."`
 }
 
 // TaskIDParams holds the ID parameter used by multiple handlers
@@ -428,41 +428,38 @@ func createBaseTask(name, schedule, description string, enabled bool) *model.Tas
 
 // handleUpdateTask updates an existing task
 func (s *MCPServer) handleUpdateTask(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	// Extract parameters
-	var params AITaskParams
+	var fields map[string]json.RawMessage
+	if err := extractParams(request, &fields); err != nil {
+		return nil, err
+	}
+	if _, exists := fields["run_at"]; exists {
+		return nil, errors.InvalidInput("run_at is only accepted at creation; remove the task and create a new one")
+	}
 
+	var params AITaskParams
 	if err := extractParams(request, &params); err != nil {
 		return nil, err
 	}
-
 	if params.ID == "" {
 		return nil, errors.InvalidInput("task ID is required")
 	}
 
 	s.logger.Debugf("Handling update_task request for task %s", params.ID)
 
-	// Get existing task
-	existingTask, err := s.scheduler.GetTask(params.ID)
+	task, err := s.scheduler.GetTask(params.ID)
 	if err != nil {
 		return nil, err
 	}
-	updatedTask := *existingTask
-
-	// Update fields with provided values
-	if err := updateTaskFields(&updatedTask, params, request.Params.Arguments); err != nil {
+	updateTaskFields(task, params, fields)
+	if err := s.scheduler.UpdateTask(task); err != nil {
 		return nil, err
 	}
 
-	// Update task in scheduler
-	if err := s.scheduler.UpdateTask(&updatedTask); err != nil {
-		return nil, err
-	}
-
-	return createTaskResponse(&updatedTask)
+	return createTaskResponse(task)
 }
 
 // updateTaskFields updates task fields with provided values
-func updateTaskFields(task *model.Task, params AITaskParams, rawJSON []byte) error {
+func updateTaskFields(task *model.Task, params AITaskParams, fields map[string]json.RawMessage) {
 	// Update non-empty string fields
 	if params.Name != "" {
 		task.Name = params.Name
@@ -503,29 +500,12 @@ func updateTaskFields(task *model.Task, params AITaskParams, rawJSON []byte) err
 
 	// Only update Schedule and Enabled if explicitly in the JSON,
 	// since their zero values ("" and false) are valid updates.
-	var rawParams map[string]interface{}
-	if err := json.Unmarshal(rawJSON, &rawParams); err == nil {
-		if _, exists := rawParams["schedule"]; exists {
-			task.Schedule = params.Schedule
-		}
-		if _, exists := rawParams["enabled"]; exists {
-			task.Enabled = params.Enabled
-		}
-		if _, exists := rawParams["run_at"]; exists {
-			if params.RunAt == nil {
-				task.RunAt = nil
-			} else {
-				runAt, err := parseRunAt(params.RunAt)
-				if err != nil {
-					return err
-				}
-				task.RunAt = runAt
-			}
-		}
+	if _, exists := fields["schedule"]; exists {
+		task.Schedule = params.Schedule
 	}
-
-	task.UpdatedAt = time.Now()
-	return nil
+	if _, exists := fields["enabled"]; exists {
+		task.Enabled = params.Enabled
+	}
 }
 
 // handleRemoveTask removes a task

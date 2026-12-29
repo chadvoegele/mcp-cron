@@ -46,10 +46,11 @@ type Task struct {
 	Body        string     `json:"body,omitempty" description:"HTTP request body for HTTP tasks"`
 	Schedule    string     `json:"schedule"`
 	RunAt       *time.Time `json:"runAt,omitempty"`
+	FiredAt     *time.Time `json:"firedAt,omitempty"`
 	Enabled     bool       `json:"enabled"`
 	Type        TaskType   `json:"type"`
 	LastRun     time.Time  `json:"lastRun,omitempty"`
-	NextRun     time.Time  `json:"nextRun,omitempty"`
+	NextRun     time.Time  `json:"nextRun,omitzero"`
 	Status      TaskStatus `json:"status"`
 	CreatedAt   time.Time  `json:"createdAt,omitempty"`
 	UpdatedAt   time.Time  `json:"updatedAt,omitempty"`
@@ -86,7 +87,7 @@ type TaskStore interface {
 	LoadTasks() ([]*Task, error)
 	GetDueTasks(now time.Time) ([]*Task, error)
 	AdvanceNextRun(taskID string, currentNextRun time.Time, newNextRun time.Time) (bool, error)
-	ConsumeOneShot(taskID string, currentNextRun time.Time) (bool, error)
+	ConsumeOneShot(taskID string, firedAt time.Time) (bool, error)
 }
 
 // MaxQueryRows is the maximum number of rows returned by QueryDB.

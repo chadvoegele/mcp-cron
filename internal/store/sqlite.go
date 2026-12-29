@@ -19,11 +19,9 @@ import (
 
 const timeFormat = time.RFC3339Nano
 
-func formatOptionalTime(t *time.Time) string {
-	if t == nil {
-		return ""
-	}
-	return t.UTC().Format(timeFormat)
+// SQLite compares run_at as text, so even whole seconds need a fixed-width fraction.
+func formatOneShotTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 // SQLiteStore implements model.ResultStore backed by a SQLite database.
@@ -143,9 +141,10 @@ func (s *SQLiteStore) GetResults(taskID string, limit int) ([]*model.Result, err
 
 // SaveTask persists a new task definition.
 func (s *SQLiteStore) SaveTask(task *model.Task) error {
-	runAt := formatOptionalTime(task.RunAt)
-	nextRun := ""
-	if !task.NextRun.IsZero() {
+	var runAt, nextRun string
+	if task.RunAt != nil {
+		runAt = formatOneShotTime(*task.RunAt)
+	} else if !task.NextRun.IsZero() {
 		nextRun = task.NextRun.Format(timeFormat)
 	}
 	headersJSON, err := marshalHeaders(task.Headers)
@@ -180,9 +179,8 @@ func (s *SQLiteStore) SaveTask(task *model.Task) error {
 
 // UpdateTask updates an existing task definition.
 func (s *SQLiteStore) UpdateTask(task *model.Task) error {
-	runAt := formatOptionalTime(task.RunAt)
 	nextRun := ""
-	if !task.NextRun.IsZero() {
+	if task.RunAt == nil && !task.NextRun.IsZero() {
 		nextRun = task.NextRun.Format(timeFormat)
 	}
 	headersJSON, err := marshalHeaders(task.Headers)
@@ -190,7 +188,7 @@ func (s *SQLiteStore) UpdateTask(task *model.Task) error {
 		return err
 	}
 	result, err := s.db.Exec(`
-		UPDATE tasks SET name=?, description=?, type=?, command=?, prompt=?, url=?, method=?, headers_json=?, body=?, schedule=?, run_at=?, enabled=?, updated_at=?, next_run=?
+		UPDATE tasks SET name=?, description=?, type=?, command=?, prompt=?, url=?, method=?, headers_json=?, body=?, schedule=?, enabled=CASE WHEN fired_at = '' THEN ? ELSE 0 END, updated_at=?, next_run=?
 		WHERE id=?`,
 		task.Name,
 		task.Description,
@@ -202,7 +200,6 @@ func (s *SQLiteStore) UpdateTask(task *model.Task) error {
 		headersJSON,
 		task.Body,
 		task.Schedule,
-		runAt,
 		boolToInt(task.Enabled),
 		task.UpdatedAt.Format(timeFormat),
 		nextRun,
@@ -234,11 +231,11 @@ func (s *SQLiteStore) DeleteTask(taskID string) error {
 func scanTask(rows *sql.Rows) (*model.Task, error) {
 	var t model.Task
 	var enabled int
-	var createdStr, updatedStr, nextRunStr, runAtStr, headersJSON string
+	var createdStr, updatedStr, nextRunStr, runAtStr, firedAtStr, headersJSON string
 	if err := rows.Scan(
 		&t.ID, &t.Name, &t.Description, &t.Type,
 		&t.Command, &t.Prompt, &t.URL, &t.Method, &headersJSON, &t.Body,
-		&t.Schedule, &runAtStr,
+		&t.Schedule, &runAtStr, &firedAtStr,
 		&enabled, &createdStr, &updatedStr, &nextRunStr,
 	); err != nil {
 		return nil, fmt.Errorf("scan task row: %w", err)
@@ -251,8 +248,11 @@ func scanTask(rows *sql.Rows) (*model.Task, error) {
 	}
 	if runAtStr != "" {
 		runAt, _ := time.Parse(timeFormat, runAtStr)
-		runAt = runAt.UTC()
 		t.RunAt = &runAt
+	}
+	if firedAtStr != "" {
+		firedAt, _ := time.Parse(timeFormat, firedAtStr)
+		t.FiredAt = &firedAt
 	}
 	if headersJSON != "" {
 		_ = json.Unmarshal([]byte(headersJSON), &t.Headers)
@@ -261,11 +261,12 @@ func scanTask(rows *sql.Rows) (*model.Task, error) {
 	return &t, nil
 }
 
+const selectTasks = `SELECT id, name, description, type, command, prompt, url, method, headers_json, body,
+	schedule, run_at, fired_at, enabled, created_at, updated_at, next_run FROM tasks`
+
 // LoadTasks returns all persisted task definitions.
 func (s *SQLiteStore) LoadTasks() ([]*model.Task, error) {
-	rows, err := s.db.Query(`
-		SELECT id, name, description, type, command, prompt, url, method, headers_json, body, schedule, run_at, enabled, created_at, updated_at, next_run
-		FROM tasks`)
+	rows, err := s.db.Query(selectTasks)
 	if err != nil {
 		return nil, fmt.Errorf("query tasks: %w", err)
 	}
@@ -288,13 +289,12 @@ func (s *SQLiteStore) LoadTasks() ([]*model.Task, error) {
 	return tasks, nil
 }
 
-// GetDueTasks returns all enabled tasks whose next_run is at or before the given time.
+// GetDueTasks returns due recurring, manually triggered and unfired one-shot tasks.
 func (s *SQLiteStore) GetDueTasks(now time.Time) ([]*model.Task, error) {
-	rows, err := s.db.Query(`
-		SELECT id, name, description, type, command, prompt, url, method, headers_json, body, schedule, run_at, enabled, created_at, updated_at, next_run
-		FROM tasks
-		WHERE enabled = 1 AND next_run != '' AND next_run <= ?`,
-		now.Format(timeFormat))
+	rows, err := s.db.Query(selectTasks+`
+		WHERE (run_at = '' AND enabled = 1 AND next_run != '' AND next_run <= ?)
+		   OR (run_at != '' AND fired_at = '' AND run_at <= ?)`,
+		now.Format(timeFormat), formatOneShotTime(now))
 	if err != nil {
 		return nil, fmt.Errorf("query due tasks: %w", err)
 	}
@@ -340,14 +340,12 @@ func (s *SQLiteStore) AdvanceNextRun(taskID string, currentNextRun time.Time, ne
 	return rows == 1, nil
 }
 
-func (s *SQLiteStore) ConsumeOneShot(taskID string, currentNextRun time.Time) (bool, error) {
+// ConsumeOneShot atomically claims a waiting one-shot, including early manual runs.
+func (s *SQLiteStore) ConsumeOneShot(taskID string, firedAt time.Time) (bool, error) {
+	stamp := formatOneShotTime(firedAt)
 	result, err := s.db.Exec(`
-		UPDATE tasks SET run_at = '', next_run = '', enabled = 0, updated_at = ?
-		WHERE id = ? AND enabled = 1 AND run_at != '' AND next_run = ?`,
-		time.Now().Format(timeFormat),
-		taskID,
-		currentNextRun.Format(timeFormat),
-	)
+		UPDATE tasks SET fired_at = ?, enabled = 0, updated_at = ?
+		WHERE id = ? AND run_at != '' AND fired_at = ''`, stamp, stamp, taskID)
 	if err != nil {
 		return false, fmt.Errorf("consume one-shot task: %w", err)
 	}

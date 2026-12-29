@@ -1027,46 +1027,83 @@ func TestRunAtRoundTripNormalizesUTC(t *testing.T) {
 	if got.RunAt.Location() != time.UTC {
 		t.Errorf("RunAt location = %v, want UTC", got.RunAt.Location())
 	}
-	if !got.NextRun.Equal(runAt) || got.NextRun.Format(timeFormat) != runAt.Format(timeFormat) {
-		t.Errorf("NextRun = %v, want original representation %v", got.NextRun, runAt)
+	if !got.NextRun.IsZero() || got.FiredAt != nil {
+		t.Fatalf("unexpected waiting task: %+v", got)
 	}
 
-	updatedRunAt := runAt.Add(time.Hour).In(location)
-	task.RunAt = &updatedRunAt
-	task.NextRun = updatedRunAt
-	if err := s.UpdateTask(task); err != nil {
-		t.Fatalf("UpdateTask: %v", err)
-	}
-	tasks, err = s.LoadTasks()
-	if err != nil {
-		t.Fatalf("LoadTasks after update: %v", err)
-	}
-	if !tasks[0].RunAt.Equal(updatedRunAt) {
-		t.Errorf("updated RunAt = %v, want instant %v", tasks[0].RunAt, updatedRunAt)
+	// This is the entire due predicate in pre-one-shot releases.
+	var count int
+	err = s.db.QueryRow(`SELECT count(*) FROM tasks WHERE enabled = 1 AND next_run != '' AND next_run <= ?`,
+		runAt.Add(time.Hour).Format(timeFormat)).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("legacy due query returned %d rows, want 0: %v", count, err)
 	}
 }
 
-func TestConsumeOneShot(t *testing.T) {
+func TestOneShotDueTimeIgnoresEnabled(t *testing.T) {
 	s := newTestStore(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("west", -7*60*60))
+	for i, offset := range []time.Duration{0, time.Nanosecond, 100 * time.Millisecond} {
+		runAt := now.UTC().Add(offset)
+		if err := s.SaveTask(&model.Task{ID: fmt.Sprint(i), RunAt: &runAt, Enabled: false}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		offset time.Duration
+		want   int
+	}{{-1, 0}, {0, 1}, {1, 2}, {99 * time.Millisecond, 2}, {100 * time.Millisecond, 3}} {
+		due, err := s.GetDueTasks(now.Add(tc.offset))
+		if err != nil || len(due) != tc.want {
+			t.Fatalf("at %v got %d due tasks, want %d: %v", tc.offset, len(due), tc.want, err)
+		}
+	}
+	claimed, err := s.ConsumeOneShot("0", now)
+	if err != nil || !claimed {
+		t.Fatalf("claim ignored enabled=false one-shot: %v", err)
+	}
+}
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
+func TestConsumeOneShotSurvivesStaleUpdateAndRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.db")
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
 	runAt := now.Add(time.Minute)
 	if err := s.SaveTask(&model.Task{
 		ID: "consume-one-shot", Name: "Consume", Type: model.TypeShellCommand,
-		Command: "echo consume", RunAt: &runAt, NextRun: runAt, Enabled: true,
-		CreatedAt: now, UpdatedAt: now,
+		Command: "echo consume", RunAt: &runAt, Enabled: true,
+		CreatedAt: now, UpdatedAt: now, FiredAt: &now,
 	}); err != nil {
 		t.Fatalf("SaveTask: %v", err)
 	}
-
-	consumed, err := s.ConsumeOneShot("consume-one-shot", runAt)
+	before, err := s.LoadTasks()
+	if err != nil || len(before) != 1 || before[0].FiredAt != nil {
+		t.Fatalf("SaveTask must leave fired_at empty: %v, %v", before, err)
+	}
+	consumed, err := s.ConsumeOneShot("consume-one-shot", now)
 	if err != nil {
 		t.Fatalf("ConsumeOneShot: %v", err)
 	}
 	if !consumed {
 		t.Fatal("expected one-shot to be consumed")
 	}
-
+	if err := s.UpdateTask(before[0]); err != nil {
+		t.Fatalf("stale UpdateTask: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if due, err := s.GetDueTasks(runAt.Add(time.Hour)); err != nil || len(due) != 0 {
+		t.Fatalf("stale task became due: %v, %v", due, err)
+	}
 	tasks, err := s.LoadTasks()
 	if err != nil {
 		t.Fatalf("LoadTasks: %v", err)
@@ -1078,8 +1115,8 @@ func TestConsumeOneShot(t *testing.T) {
 	if got.Enabled {
 		t.Error("consumed task is enabled, want false")
 	}
-	if got.RunAt != nil {
-		t.Errorf("consumed RunAt = %v, want nil", got.RunAt)
+	if got.RunAt == nil || !got.RunAt.Equal(runAt) || got.FiredAt == nil || *got.FiredAt != now {
+		t.Errorf("consumed task lost original times: %+v", got)
 	}
 	if !got.NextRun.IsZero() {
 		t.Errorf("consumed NextRun = %v, want zero", got.NextRun)

@@ -83,7 +83,10 @@ var migrations = []migration{
 	{
 		version: 5,
 		up: func(tx *sql.Tx) error {
-			_, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN run_at TEXT DEFAULT ''`)
+			_, err := tx.Exec(`
+				ALTER TABLE tasks ADD COLUMN run_at TEXT NOT NULL DEFAULT '';
+				ALTER TABLE tasks ADD COLUMN fired_at TEXT NOT NULL DEFAULT '';
+			`)
 			return err
 		},
 	},

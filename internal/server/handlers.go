@@ -127,7 +127,7 @@ func validateTaskParams(name string) error {
 }
 
 func parseRunAt(value *string) (*time.Time, error) {
-	if value == nil {
+	if value == nil || *value == "" {
 		return nil, nil
 	}
 

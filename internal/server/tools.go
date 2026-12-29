@@ -28,11 +28,11 @@ type ToolDefinition struct {
 
 // registerToolsDeclarative sets up all the MCP tools using a more declarative approach
 func (s *MCPServer) registerToolsDeclarative() {
-	// Define all the tools in one place
+	const scheduling = " Provide 'schedule' for recurring execution, 'run_at' for a one-shot at an RFC 3339 timestamp, or neither for on-demand execution. 'schedule' and 'run_at' are mutually exclusive. One-shots ignore 'enabled' and cannot be edited after creation."
 	tools := []ToolDefinition{
 		{
 			Name:        "list_tasks",
-			Description: "Lists all tasks (scheduled and on-demand)",
+			Description: "Lists recurring, one-shot and on-demand tasks",
 			Handler:     s.handleListTasks,
 			Parameters:  struct{}{},
 		},
@@ -44,49 +44,49 @@ func (s *MCPServer) registerToolsDeclarative() {
 		},
 		{
 			Name:        "add_task",
-			Description: "Adds a new shell command task. Requires 'name' and 'command'. Provide 'schedule' for recurring execution, 'run_at' for one-shot execution at an absolute RFC 3339 timestamp, or omit both for an on-demand task triggered via run_task. 'schedule' and 'run_at' are mutually exclusive. Set 'enabled' to true to activate immediately.",
+			Description: "Adds a new shell command task. Requires 'name' and 'command'." + scheduling,
 			Handler:     s.handleAddTask,
 			Parameters:  TaskParams{},
 		},
 		{
 			Name:        "add_ai_task",
-			Description: "Adds a new AI (LLM) task. Requires 'name' and 'prompt'. Provide 'schedule' for recurring execution, 'run_at' for one-shot execution at an absolute RFC 3339 timestamp, or omit both for an on-demand task triggered via run_task. 'schedule' and 'run_at' are mutually exclusive. Set 'enabled' to true to activate immediately.",
+			Description: "Adds a new AI (LLM) task. Requires 'name' and 'prompt'." + scheduling,
 			Handler:     s.handleAddAITask,
 			Parameters:  AITaskParams{},
 		},
 		{
 			Name:        "add_http_task",
-			Description: "Adds a new HTTP (webhook) task. Requires 'name' and 'url'. 'method' defaults to POST. 'headers' is a JSON object of string→string. 'body' is the request body. Provide 'schedule' for recurring execution, 'run_at' for one-shot execution at an absolute RFC 3339 timestamp, or omit both for an on-demand task triggered via run_task. 'schedule' and 'run_at' are mutually exclusive. The result captures HTTP status (as exit_code), response body preview (as output), and round-trip latency (as duration).",
+			Description: "Adds a new HTTP (webhook) task. Requires 'name' and 'url'. 'method' defaults to POST. 'headers' is a JSON object of string→string. 'body' is the request body. The result captures HTTP status (as exit_code), response body preview (as output), and round-trip latency (as duration)." + scheduling,
 			Handler:     s.handleAddHTTPTask,
 			Parameters:  TaskParams{},
 		},
 		{
 			Name:        "update_task",
-			Description: "Updates an existing task. Requires 'id'. Only provided fields are updated; omitted fields remain unchanged. Set 'run_at' to an absolute RFC 3339 timestamp to arm a one-shot task, or null to clear it; it is mutually exclusive with 'schedule'.",
+			Description: "Updates only the supplied fields of a recurring or on-demand task by 'id'. To change a one-shot, remove it and create a new task.",
 			Handler:     s.handleUpdateTask,
 			Parameters:  AITaskParams{},
 		},
 		{
 			Name:        "remove_task",
-			Description: "Permanently removes a task by ID",
+			Description: "Permanently removes a task by ID, cancelling a waiting one-shot",
 			Handler:     s.handleRemoveTask,
 			Parameters:  TaskIDParams{},
 		},
 		{
 			Name:        "run_task",
-			Description: "Executes a task by ID, waits for completion, and returns the result. Use this to trigger on-demand tasks (created without a schedule) or to manually run a scheduled task outside its normal schedule.",
+			Description: "Executes a task by ID, waits for completion, and returns the result. Running a waiting one-shot early uses its only execution.",
 			Handler:     s.handleRunTask,
 			Parameters:  TaskIDParams{},
 		},
 		{
 			Name:        "enable_task",
-			Description: "Enables a task so it runs on its schedule or can be triggered via run_task",
+			Description: "Enables a recurring or on-demand task",
 			Handler:     s.handleEnableTask,
 			Parameters:  TaskIDParams{},
 		},
 		{
 			Name:        "disable_task",
-			Description: "Disables a task so it stops running and cannot be triggered",
+			Description: "Disables a recurring or on-demand task",
 			Handler:     s.handleDisableTask,
 			Parameters:  TaskIDParams{},
 		},
@@ -121,13 +121,21 @@ func (s *MCPServer) registerToolsDeclarative() {
 
 // registerToolWithError registers a tool with the MCP server
 func registerToolWithError(srv *mcp.Server, def ToolDefinition) {
-	schema := buildSchema(def.Parameters)
 	tool := &mcp.Tool{
 		Name:        def.Name,
 		Description: def.Description,
-		InputSchema: schema,
+		InputSchema: def.inputSchema(),
 	}
 	srv.AddTool(tool, def.Handler)
+}
+
+func (def ToolDefinition) inputSchema() map[string]interface{} {
+	schema := buildSchema(def.Parameters)
+	if def.Name == "update_task" {
+		delete(schema["properties"].(map[string]interface{}), "run_at")
+		schema["required"] = []string{"id"}
+	}
+	return schema
 }
 
 // buildSchema converts a Go struct with json and description tags into a JSON Schema object

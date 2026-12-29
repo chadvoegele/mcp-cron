@@ -14,10 +14,8 @@ import (
 	"github.com/robfig/cron/v3"
 )
 
-// Scheduler manages cron tasks using a poll-based database scheduler.
-// Instead of an in-memory cron engine, it stores next_run in the database
-// and polls for due tasks on each tick. Optimistic locking on next_run
-// prevents duplicate execution across multiple instances.
+// Scheduler polls for due tasks and claims each execution by advancing
+// next_run or, for a one-shot, setting fired_at.
 type Scheduler struct {
 	parser       cron.Parser
 	tasks        map[string]*model.Task
@@ -89,10 +87,8 @@ func (s *Scheduler) AddTask(task *model.Task) error {
 		}
 		task.NextRun = nextRun
 	} else if task.RunAt != nil {
+		task.Enabled = true
 		task.NextRun = time.Time{}
-		if task.Enabled {
-			task.NextRun = task.RunAt.In(s.now().Location())
-		}
 	}
 
 	// Persist to store first
@@ -102,8 +98,9 @@ func (s *Scheduler) AddTask(task *model.Task) error {
 		}
 	}
 
-	// Store the task in memory
-	s.tasks[task.ID] = task
+	// Keep runtime changes separate from the caller's creation response.
+	cached := *task
+	s.tasks[task.ID] = &cached
 
 	return nil
 }
@@ -131,21 +128,33 @@ func (s *Scheduler) RemoveTask(taskID string) error {
 	return nil
 }
 
+func immutableOneShotError() error {
+	return errors.InvalidInput("one-shot tasks cannot be edited or reused; remove the task and create a new one")
+}
+
+// getEditableTask returns the cached task for mutation while the caller holds s.mu.
+func (s *Scheduler) getEditableTask(taskID string) (*model.Task, error) {
+	task, exists := s.tasks[taskID]
+	if !exists {
+		return nil, errors.NotFound("task", taskID)
+	}
+	if task.RunAt != nil {
+		return nil, immutableOneShotError()
+	}
+	return task, nil
+}
+
 // EnableTask enables a disabled task
 func (s *Scheduler) EnableTask(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	task, exists := s.tasks[taskID]
-	if !exists {
-		return errors.NotFound("task", taskID)
+	task, err := s.getEditableTask(taskID)
+	if err != nil {
+		return err
 	}
-
 	if task.Enabled {
 		return nil // Already enabled
-	}
-	if task.Schedule != "" && task.RunAt != nil {
-		return errors.InvalidInput("schedule and run_at are mutually exclusive")
 	}
 
 	task.Enabled = true
@@ -161,8 +170,6 @@ func (s *Scheduler) EnableTask(taskID string) error {
 			return err
 		}
 		task.NextRun = nextRun
-	} else if task.RunAt != nil {
-		task.NextRun = task.RunAt.In(s.now().Location())
 	}
 
 	// Persist to store
@@ -181,11 +188,10 @@ func (s *Scheduler) DisableTask(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	task, exists := s.tasks[taskID]
-	if !exists {
-		return errors.NotFound("task", taskID)
+	task, err := s.getEditableTask(taskID)
+	if err != nil {
+		return err
 	}
-
 	if !task.Enabled {
 		return nil // Already disabled
 	}
@@ -205,7 +211,7 @@ func (s *Scheduler) DisableTask(taskID string) error {
 	return nil
 }
 
-// GetTask retrieves a task by ID
+// GetTask returns a snapshot of the task by ID.
 func (s *Scheduler) GetTask(taskID string) (*model.Task, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -215,7 +221,8 @@ func (s *Scheduler) GetTask(taskID string) (*model.Task, error) {
 		return nil, errors.NotFound("task", taskID)
 	}
 
-	return task, nil
+	snapshot := *task
+	return &snapshot, nil
 }
 
 // ListTasks returns all tasks
@@ -225,7 +232,8 @@ func (s *Scheduler) ListTasks() []*model.Task {
 
 	tasks := make([]*model.Task, 0, len(s.tasks))
 	for _, task := range s.tasks {
-		tasks = append(tasks, task)
+		snapshot := *task
+		tasks = append(tasks, &snapshot)
 	}
 
 	return tasks
@@ -236,13 +244,12 @@ func (s *Scheduler) UpdateTask(task *model.Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	_, exists := s.tasks[task.ID]
-	if !exists {
-		return errors.NotFound("task", task.ID)
+	cached, err := s.getEditableTask(task.ID)
+	if err != nil {
+		return err
 	}
-
-	if task.Schedule != "" && task.RunAt != nil {
-		return errors.InvalidInput("schedule and run_at are mutually exclusive")
+	if task.RunAt != nil {
+		return immutableOneShotError()
 	}
 
 	// Recompute next_run if enabled and has a schedule
@@ -252,31 +259,21 @@ func (s *Scheduler) UpdateTask(task *model.Task) error {
 			return err
 		}
 		task.NextRun = nextRun
-	} else if task.Enabled && task.RunAt != nil {
-		task.NextRun = task.RunAt.In(s.now().Location())
-	} else if !task.Enabled {
-		task.NextRun = time.Time{} // Clear next_run for disabled tasks
 	} else {
-		task.NextRun = time.Time{} // On-demand task: no schedule, clear next_run
+		task.NextRun = time.Time{}
 	}
 
-	// Update the task
 	task.UpdatedAt = s.now()
-	s.tasks[task.ID] = task
-
-	// Persist to store
 	if s.taskStore != nil {
 		if err := s.taskStore.UpdateTask(task); err != nil {
 			return fmt.Errorf("persist task update: %w", err)
 		}
 	}
-
+	*cached = *task
 	return nil
 }
 
-// RunTaskNow triggers immediate execution of a task by setting its next_run to now.
-// The poll loop picks it up on the next tick (≤PollInterval). After execution,
-// scheduled tasks resume their normal schedule; on-demand tasks go back to idle.
+// RunTaskNow fires a waiting one-shot directly or queues other tasks for the next tick.
 func (s *Scheduler) RunTaskNow(taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,12 +283,18 @@ func (s *Scheduler) RunTaskNow(taskID string) error {
 		return errors.NotFound("task", taskID)
 	}
 
+	if task.RunAt != nil {
+		claimed, err := s.fireOneShot(task)
+		if err == nil && !claimed {
+			return immutableOneShotError()
+		}
+		return err
+	}
 	if !task.Enabled {
 		return errors.InvalidInput("cannot run disabled task; enable it first")
 	}
 
-	now := s.now()
-	task.NextRun = now
+	task.NextRun = s.now()
 
 	// Persist to store so the poll loop's GetDueTasks picks it up
 	if s.taskStore != nil {
@@ -351,12 +354,6 @@ func (s *Scheduler) LoadTasks() error {
 				}
 			}
 		}
-		if task.Enabled && task.NextRun.IsZero() && task.RunAt != nil && task.Schedule == "" {
-			task.NextRun = task.RunAt.In(s.now().Location())
-			if err := s.taskStore.UpdateTask(task); err != nil {
-				return fmt.Errorf("persist one-shot next_run: %w", err)
-			}
-		}
 	}
 
 	return nil
@@ -399,14 +396,15 @@ func (s *Scheduler) pollTick() {
 		return
 	}
 
-	// Refresh in-memory tasks from DB
+	// Serialize refresh with manual claims so a pre-claim read cannot replace fired_at.
+	s.mu.Lock()
 	tasks, err := s.taskStore.LoadTasks()
 	if err != nil {
+		s.mu.Unlock()
 		s.logger.Errorf("Poll: failed to load tasks: %v", err)
 		return
 	}
 
-	s.mu.Lock()
 	// Merge fresh DB state into the in-memory map, preserving runtime-only fields
 	newTasks := make(map[string]*model.Task, len(tasks))
 	for _, t := range tasks {
@@ -429,27 +427,13 @@ func (s *Scheduler) pollTick() {
 	}
 
 	for _, task := range dueTasks {
-		if task.Schedule == "" && task.RunAt != nil {
-			claimed, err := s.taskStore.ConsumeOneShot(task.ID, task.NextRun)
-			if err != nil {
-				s.logger.Errorf("Poll: failed to consume one-shot task %s: %v", task.ID, err)
-				continue
-			}
-			if !claimed {
-				continue
-			}
-
+		if task.RunAt != nil {
 			s.mu.Lock()
-			if memTask, exists := s.tasks[task.ID]; exists {
-				memTask.Enabled = false
-				memTask.RunAt = nil
-				memTask.NextRun = time.Time{}
-				memTask.Status = model.StatusDisabled
-			}
+			_, err := s.fireOneShot(task)
 			s.mu.Unlock()
-
-			s.taskWg.Add(1)
-			go s.executeTask(task)
+			if err != nil {
+				s.logger.Errorf("Poll: failed to claim one-shot task %s: %v", task.ID, err)
+			}
 			continue
 		}
 
@@ -486,6 +470,31 @@ func (s *Scheduler) pollTick() {
 		s.taskWg.Add(1)
 		go s.executeTask(task)
 	}
+}
+
+// fireOneShot claims before dispatch so even a failed execution is final.
+// The caller holds s.mu.
+func (s *Scheduler) fireOneShot(task *model.Task) (bool, error) {
+	if task.FiredAt != nil {
+		return false, nil
+	}
+	firedAt := s.now().UTC()
+	if s.taskStore != nil {
+		claimed, err := s.taskStore.ConsumeOneShot(task.ID, firedAt)
+		if err != nil || !claimed {
+			return false, err
+		}
+	}
+	snapshot := *task
+	snapshot.FiredAt = &firedAt
+	snapshot.Enabled = false
+	snapshot.UpdatedAt = firedAt
+	if cached := s.tasks[task.ID]; cached != nil {
+		*cached = snapshot
+	}
+	s.taskWg.Add(1)
+	go s.executeTask(&snapshot)
+	return true, nil
 }
 
 // executeTask runs a single task execution.

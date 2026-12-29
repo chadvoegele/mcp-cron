@@ -1405,13 +1405,12 @@ func TestOneShotFailureIsConsumedWithoutRetry(t *testing.T) {
 		t.Fatalf("AddTask: %v", err)
 	}
 
-	s.pollTick()
-	if err := s.Stop(); err != nil {
-		t.Fatalf("Stop: %v", err)
+	for range 4 {
+		s.pollTick()
 	}
-	s.pollTick()
+	s.taskWg.Wait()
 	if got := executionCount.Load(); got != 1 {
-		t.Fatalf("execution count after a second poll = %d, want 1", got)
+		t.Fatalf("execution count after repeated polls = %d, want 1", got)
 	}
 	if got, err := s.GetTask("failed-one-shot"); err != nil {
 		t.Fatalf("GetTask: %v", err)
@@ -1420,7 +1419,7 @@ func TestOneShotFailureIsConsumedWithoutRetry(t *testing.T) {
 	}
 }
 
-func TestRunTaskNowConsumesArmedOneShot(t *testing.T) {
+func TestRunTaskNowConsumesWaitingOneShot(t *testing.T) {
 	taskStore := newTestStoreForScheduler(t)
 	var executionCount atomic.Int32
 
@@ -1440,29 +1439,103 @@ func TestRunTaskNowConsumesArmedOneShot(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddTask: %v", err)
 	}
+	other := NewScheduler(createTestConfig(), testLogger())
+	other.SetTaskStore(taskStore)
+	if err := other.LoadTasks(); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.RunTaskNow("manual-one-shot"); err != nil {
 		t.Fatalf("RunTaskNow: %v", err)
 	}
-	armed, err := s.GetTask("manual-one-shot")
-	if err != nil {
-		t.Fatalf("GetTask after RunTaskNow: %v", err)
+	s.taskWg.Wait()
+	if executionCount.Load() != 1 {
+		t.Fatal("manual claim did not execute before the next poll")
 	}
-	if armed.RunAt == nil || !armed.RunAt.Equal(runAt) || armed.NextRun.After(time.Now()) {
-		t.Fatalf("RunTaskNow did not arm immediate one-shot: %+v", armed)
+	if err := other.RunTaskNow("manual-one-shot"); err == nil {
+		t.Fatal("stale scheduler claimed a fired one-shot")
 	}
-
-	s.pollTick()
-	if err := s.Stop(); err != nil {
-		t.Fatalf("Stop: %v", err)
+	s.nowFunc = func() time.Time { return runAt }
+	for range 3 {
+		s.pollTick()
 	}
+	s.taskWg.Wait()
 	if got := executionCount.Load(); got != 1 {
+		t.Fatalf("execution count at run_at = %d, want 1", got)
+	}
+}
+
+// Hold each poll after its due query so both schedulers try to claim the same row.
+type concurrentPollStore struct {
+	model.TaskStore
+	ready sync.WaitGroup
+}
+
+func (s *concurrentPollStore) GetDueTasks(now time.Time) ([]*model.Task, error) {
+	due, err := s.TaskStore.GetDueTasks(now)
+	s.ready.Done()
+	s.ready.Wait()
+	return due, err
+}
+
+func TestOneShotConcurrentPolls(t *testing.T) {
+	shared := &concurrentPollStore{TaskStore: newTestStoreForScheduler(t)}
+	runAt := time.Now().Add(-time.Hour)
+	if err := shared.SaveTask(&model.Task{ID: "due", RunAt: &runAt, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	var executions atomic.Int32
+	executor := &MockTaskExecutor{ExecuteFunc: func(context.Context, *model.Task, time.Duration) error {
+		executions.Add(1)
+		return nil
+	}}
+	var polls sync.WaitGroup
+	shared.ready.Add(2)
+	for range 2 {
+		s := NewScheduler(createTestConfig(), testLogger())
+		s.SetTaskStore(shared)
+		s.SetTaskExecutor(executor)
+		polls.Go(func() {
+			s.pollTick()
+			s.taskWg.Wait()
+		})
+	}
+	polls.Wait()
+	if got := executions.Load(); got != 1 {
+		t.Fatalf("concurrent polls executed %d times, want 1", got)
+	}
+}
+
+func TestOneShotPollAndCancel(t *testing.T) {
+	s := NewScheduler(createTestConfig(), testLogger())
+	s.SetTaskStore(newTestStoreForScheduler(t))
+	var executions atomic.Int32
+	s.SetTaskExecutor(&MockTaskExecutor{ExecuteFunc: func(_ context.Context, task *model.Task, _ time.Duration) error {
+		if task.ID != "keep" {
+			t.Errorf("executed cancelled task %s", task.ID)
+		}
+		executions.Add(1)
+		return nil
+	}})
+	runAt := time.Now().Add(time.Hour)
+	for _, id := range []string{"keep", "cancel"} {
+		if err := s.AddTask(&model.Task{ID: id, RunAt: &runAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.pollTick()
+	s.taskWg.Wait()
+	if executions.Load() != 0 {
+		t.Fatal("one-shot ran before run_at")
+	}
+	if err := s.RemoveTask("cancel"); err != nil {
+		t.Fatal(err)
+	}
+	s.nowFunc = func() time.Time { return runAt.Add(time.Second) }
+	for range 4 {
+		s.pollTick()
+	}
+	s.taskWg.Wait()
+	if got := executions.Load(); got != 1 {
 		t.Fatalf("execution count = %d, want 1", got)
-	}
-	loaded, err := taskStore.LoadTasks()
-	if err != nil {
-		t.Fatalf("LoadTasks: %v", err)
-	}
-	if loaded[0].Enabled || loaded[0].RunAt != nil || !loaded[0].NextRun.IsZero() {
-		t.Fatalf("manually consumed task persisted as armed: %+v", loaded[0])
 	}
 }
