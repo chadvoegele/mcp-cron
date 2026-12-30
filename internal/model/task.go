@@ -50,7 +50,7 @@ type Task struct {
 	Enabled     bool       `json:"enabled"`
 	Type        TaskType   `json:"type"`
 	LastRun     time.Time  `json:"lastRun,omitempty"`
-	NextRun     time.Time  `json:"nextRun,omitzero"`
+	NextRun     time.Time  `json:"nextRun,omitempty"`
 	Status      TaskStatus `json:"status"`
 	CreatedAt   time.Time  `json:"createdAt,omitempty"`
 	UpdatedAt   time.Time  `json:"updatedAt,omitempty"`

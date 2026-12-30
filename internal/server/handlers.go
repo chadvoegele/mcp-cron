@@ -126,24 +126,16 @@ func validateTaskParams(name string) error {
 	return nil
 }
 
-func parseRunAt(value *string) (*time.Time, error) {
-	if value == nil || *value == "" {
+func parseRunAt(value string) (*time.Time, error) {
+	if value == "" {
 		return nil, nil
 	}
-
-	runAt, err := time.Parse(time.RFC3339, *value)
+	runAt, err := time.Parse(time.RFC3339, value)
 	if err != nil {
 		return nil, errors.InvalidInput("run_at must be an RFC 3339 timestamp")
 	}
-	runAt = runAt.UTC()
-	return &runAt, nil
-}
-
-func validateTaskSchedule(schedule string, runAt *time.Time) error {
-	if schedule != "" && runAt != nil {
-		return errors.InvalidInput("schedule and run_at are mutually exclusive")
-	}
-	return nil
+	utc := runAt.UTC()
+	return &utc, nil
 }
 
 // validateShellTaskParams validates the parameters specific to shell tasks

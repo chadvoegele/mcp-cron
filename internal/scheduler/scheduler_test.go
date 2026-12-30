@@ -1539,3 +1539,36 @@ func TestOneShotPollAndCancel(t *testing.T) {
 		t.Fatalf("execution count = %d, want 1", got)
 	}
 }
+
+type staleOneShotStore struct {
+	model.TaskStore
+	tasks []*model.Task
+}
+
+func (s staleOneShotStore) LoadTasks() ([]*model.Task, error) {
+	return s.tasks, nil
+}
+
+func TestOneShotStaleRefreshAfterManualRun(t *testing.T) {
+	store := newTestStoreForScheduler(t)
+	s := NewScheduler(createTestConfig(), testLogger())
+	s.SetTaskStore(store)
+	runAt := time.Now().Add(time.Hour)
+	if err := s.AddTask(&model.Task{ID: "early", RunAt: &runAt}); err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := store.LoadTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RunTaskNow("early"); err != nil {
+		t.Fatal(err)
+	}
+	s.taskWg.Wait()
+	s.SetTaskStore(staleOneShotStore{store, waiting})
+	s.pollTick()
+	got, err := s.GetTask("early")
+	if err != nil || got.FiredAt == nil || got.Enabled {
+		t.Fatalf("stale refresh lost manual claim: %+v, %v", got, err)
+	}
+}

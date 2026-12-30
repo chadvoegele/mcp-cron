@@ -18,15 +18,9 @@ func TestOneShotRunAtSchema(t *testing.T) {
 		{Name: "add_http_task", Parameters: TaskParams{}},
 		{Name: "update_task", Parameters: AITaskParams{}},
 	} {
-		schema := tool.inputSchema()
+		schema := buildSchema(tool.Parameters)
 		properties := schema["properties"].(map[string]interface{})
 		runAt, ok := properties["run_at"].(map[string]interface{})
-		if tool.Name == "update_task" {
-			if ok {
-				t.Error("update_task must not advertise run_at")
-			}
-			continue
-		}
 		if !ok || runAt["type"] != "string" || !strings.Contains(runAt["description"].(string), "RFC 3339") {
 			t.Errorf("%s run_at schema = %v, want RFC 3339 string", tool.Name, runAt)
 		}
@@ -71,16 +65,27 @@ func TestAddOneShotTaskTypes(t *testing.T) {
 	}
 }
 
+func addShellWithRunAt(t *testing.T, srv *MCPServer, schedule, runAt string) model.Task {
+	t.Helper()
+	args := map[string]any{"name": "test", "command": "echo early", "enabled": true, "schedule": schedule, "run_at": runAt}
+	result, err := srv.handleAddTask(t.Context(), makeRequest(t, args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task model.Task
+	parseResponse(t, result, &task)
+	return task
+}
+
 func TestOneShotTimestampValidation(t *testing.T) {
 	srv := createAITestServer(t)
 	for _, value := range []string{"tomorrow", "10m"} {
-		args := TaskParams{Name: "bad", Command: "echo bad", RunAt: &value}
+		args := map[string]any{"name": "bad", "command": "echo bad", "run_at": value}
 		if _, err := srv.handleAddTask(t.Context(), makeRequest(t, args)); err == nil || !strings.HasPrefix(err.Error(), "invalid input:") {
 			t.Errorf("run_at %q: expected invalid input, got %v", value, err)
 		}
 	}
-	empty := ""
-	task := mustAddShellTask(t, srv, TaskParams{Name: "daily", Command: "echo daily", Schedule: "@daily", RunAt: &empty, Enabled: true})
+	task := addShellWithRunAt(t, srv, "@daily", "")
 	if task.RunAt != nil || task.Schedule != "@daily" || task.NextRun.IsZero() {
 		t.Fatalf("empty run_at changed recurring task: %+v", task)
 	}
@@ -125,13 +130,18 @@ func assertRemoveAndRecreate(t *testing.T, err error) {
 	}
 }
 
-func TestUpdateTaskRejectsRunAt(t *testing.T) {
+func TestUpdateTaskRunAt(t *testing.T) {
 	srv := createAITestServer(t)
 	for _, schedule := range []string{"", "@daily"} {
 		task := mustAddShellTask(t, srv, TaskParams{Name: "ordinary", Command: "echo ordinary", Schedule: schedule})
-		for _, value := range []any{nil, "", "2030-01-02T03:04:05Z"} {
+		_, err := srv.handleUpdateTask(t.Context(), makeRequest(t, map[string]any{"id": task.ID, "run_at": "2030-01-02T03:04:05Z"}))
+		assertRemoveAndRecreate(t, err)
+
+		for _, value := range []any{nil, ""} {
 			_, err := srv.handleUpdateTask(t.Context(), makeRequest(t, map[string]any{"id": task.ID, "run_at": value}))
-			assertRemoveAndRecreate(t, err)
+			if err != nil {
+				t.Errorf("expected run_at %v to count as omitted: %v", value, err)
+			}
 		}
 	}
 }
@@ -139,12 +149,15 @@ func TestUpdateTaskRejectsRunAt(t *testing.T) {
 func TestOneShotImmutableBeforeAndAfterRunTask(t *testing.T) {
 	srv := createIntegrationTestServer(t, integrationOpts{withStore: true, pollInterval: 20 * time.Millisecond})
 	runAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	task := mustAddShellTask(t, srv, TaskParams{Name: "manual", Command: "echo early", RunAt: &runAt})
+	task := addShellWithRunAt(t, srv, "", runAt)
 	req := makeRequest(t, TaskIDParams{ID: task.ID})
 	checkEdits := func() {
 		t.Helper()
 		_, err := srv.handleUpdateTask(t.Context(), makeRequest(t, map[string]any{"id": task.ID, "name": "changed"}))
 		assertRemoveAndRecreate(t, err)
+		if got := mustGetTask(t, srv, task.ID); got.Name != task.Name {
+			t.Fatalf("rejected edit changed name to %q", got.Name)
+		}
 		_, err = srv.handleEnableTask(t.Context(), req)
 		assertRemoveAndRecreate(t, err)
 		_, err = srv.handleDisableTask(t.Context(), req)
@@ -164,9 +177,9 @@ func TestOneShotImmutableBeforeAndAfterRunTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tasks []map[string]any
+	var tasks []model.Task
 	parseResponse(t, result, &tasks)
-	if len(tasks) != 1 || tasks[0]["firedAt"] == nil || tasks[0]["nextRun"] != nil {
+	if len(tasks) != 1 || tasks[0].FiredAt == nil || !tasks[0].NextRun.IsZero() {
 		t.Fatalf("unexpected list_tasks response: %v", tasks)
 	}
 }

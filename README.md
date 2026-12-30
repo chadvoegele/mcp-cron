@@ -238,16 +238,16 @@ When running with stdio transport, logs are redirected to a `mcp-cron.log` log f
 
 The server exposes several tools through the MCP protocol:
 
-1. `list_tasks` - Lists recurring, one-shot and on-demand tasks
+1. `list_tasks` - Lists all tasks (scheduled and on-demand)
 2. `get_task` - Gets a specific task by ID
-3. `add_task` - Adds a shell command task
-4. `add_ai_task` - Adds an AI (LLM) task with a prompt
-5. `add_http_task` - Adds an HTTP (webhook) task that sends a request to a `url`
-6. `update_task` - Updates a recurring or on-demand task
-7. `remove_task` - Removes a task by ID, cancelling a waiting one-shot
-8. `run_task` - Executes a task by ID, waits for completion, and returns the result
-9. `enable_task` - Enables a recurring or on-demand task
-10. `disable_task` - Disables a recurring or on-demand task
+3. `add_task` - Adds a new shell command task (provide `schedule` for recurring, `run_at` for one-shot, or neither for on-demand)
+4. `add_ai_task` - Adds a new AI (LLM) task with a prompt (provide `schedule` for recurring, `run_at` for one-shot, or neither for on-demand)
+5. `add_http_task` - Adds a new HTTP (webhook) task that issues an HTTP request to a `url` (provide `schedule` for recurring, `run_at` for one-shot, or neither for on-demand)
+6. `update_task` - Updates an existing task
+7. `remove_task` - Removes a task by ID
+8. `run_task` - Executes a task by ID, waits for completion, and returns the result (for on-demand tasks or ad-hoc runs of scheduled tasks)
+9. `enable_task` - Enables a task so it runs on its schedule or can be triggered via `run_task`
+10. `disable_task` - Disables a task so it stops running and cannot be triggered
 11. `get_task_result` - Gets execution results for a task (latest by default, or recent history with `limit`)
 12. `query_task_result` - Runs a read-only SQL query against the database (SELECT only, capped at 1000 rows)
 
@@ -291,17 +291,16 @@ For HTTP tasks, the result row reuses the existing columns:
 
 This keeps `query_task_result` queries uniform — e.g. `SELECT COUNT(*) FROM results WHERE task_id='x' AND exit_code >= 200 AND exit_code < 300` counts successful HTTP calls.
 
-### Choosing when a task runs
+**Scheduled, one-shot and on-demand tasks:**
+- **Scheduled**: Provide a `schedule` (cron expression) — the task runs automatically on that schedule.
+- **On-demand**: Omit `schedule` and `run_at` — the task sits idle until triggered via `run_task`.
+- **One-shot**: Provide `run_at` instead of `schedule` on any add tool. Use an RFC 3339 timestamp such as `2030-01-02T03:04:05Z`. A past time fires on the next poll. An empty `run_at` counts as omitted.
 
-All three add tools accept the same scheduling options. Choose at most one of `schedule` and `run_at`. An empty string counts as omitted.
+One-shots ignore `enabled`. Use `remove_task` to cancel or `run_task` to fire early. You cannot edit, enable or disable a one-shot. To change or repeat it, remove it and create a new task.
 
-- **Recurring**: Set `schedule` to a cron expression. An extra `run_task` execution leaves the normal schedule in place.
-- **On-demand**: Omit both fields to trigger the task with `run_task`.
-- **One-shot**: Set `run_at` to an RFC 3339 timestamp, such as `2030-01-02T03:04:05Z`. The task is active immediately, even with `enabled: false`. A past timestamp fires on the next poll.
+The task keeps `runAt` and leaves `nextRun` at its zero value. Before execution, the scheduler sets `firedAt` and disables the task. It never retries, even on failure. Check `get_task_result` for the outcome.
 
-Use `remove_task` to cancel a waiting one-shot or `run_task` to fire it early. It never fires again, even if execution fails. To edit, reschedule or repeat a one-shot, remove it and create a new task. Only the add tools accept `run_at`.
-
-One-shot responses keep the requested time in `runAt` and omit `nextRun`. Once claimed, the task shows `enabled: false` and `firedAt` records the claim time, not the outcome. Check `get_task_result` for the result.
+`run_task` also works on scheduled tasks for ad-hoc execution outside their normal schedule. After execution, scheduled tasks resume their normal schedule; on-demand tasks return to idle.
 
 ### Task Status
 
@@ -314,7 +313,7 @@ The tasks can have the following status values:
 
 ### Cron Expression Format
 
-Only recurring tasks use cron expressions. The scheduler uses the [github.com/robfig/cron/v3](https://github.com/robfig/cron) library for parsing. The format includes seconds:
+Cron expressions are required for scheduled tasks and omitted for on-demand tasks. The scheduler uses the [github.com/robfig/cron/v3](https://github.com/robfig/cron) library for parsing. The format includes seconds:
 
 ```
 ┌───────────── second (0 - 59) (Optional)
