@@ -1540,35 +1540,43 @@ func TestOneShotPollAndCancel(t *testing.T) {
 	}
 }
 
-type staleOneShotStore struct {
+type pausedRefreshStore struct {
 	model.TaskStore
-	tasks []*model.Task
+	loaded chan struct{}
+	resume chan struct{}
 }
 
-func (s staleOneShotStore) LoadTasks() ([]*model.Task, error) {
-	return s.tasks, nil
+func (s pausedRefreshStore) LoadTasks() ([]*model.Task, error) {
+	tasks, err := s.TaskStore.LoadTasks()
+	close(s.loaded)
+	<-s.resume
+	return tasks, err
 }
 
-func TestOneShotStaleRefreshAfterManualRun(t *testing.T) {
-	store := newTestStoreForScheduler(t)
+func TestOneShotManualRunDuringRefresh(t *testing.T) {
+	store := pausedRefreshStore{newTestStoreForScheduler(t), make(chan struct{}), make(chan struct{})}
 	s := NewScheduler(createTestConfig(), testLogger())
 	s.SetTaskStore(store)
 	runAt := time.Now().Add(time.Hour)
 	if err := s.AddTask(&model.Task{ID: "early", RunAt: &runAt}); err != nil {
 		t.Fatal(err)
 	}
-	waiting, err := store.LoadTasks()
+	var poll sync.WaitGroup
+	poll.Go(s.pollTick)
+	<-store.loaded
+	if s.mu.TryLock() {
+		s.mu.Unlock()
+		t.Error("manual claim could interleave with the cache refresh")
+	}
+	close(store.resume)
+	err := s.RunTaskNow("early")
+	poll.Wait()
+	s.taskWg.Wait()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RunTaskNow("early"); err != nil {
-		t.Fatal(err)
-	}
-	s.taskWg.Wait()
-	s.SetTaskStore(staleOneShotStore{store, waiting})
-	s.pollTick()
 	got, err := s.GetTask("early")
 	if err != nil || got.FiredAt == nil || got.Enabled {
-		t.Fatalf("stale refresh lost manual claim: %+v, %v", got, err)
+		t.Fatalf("refresh lost manual claim: %+v, %v", got, err)
 	}
 }

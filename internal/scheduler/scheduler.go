@@ -409,23 +409,19 @@ func (s *Scheduler) pollTick() {
 		return
 	}
 
-	// Refresh in-memory tasks from DB
+	// Keep manual claims from racing with the cache refresh.
+	s.mu.Lock()
 	tasks, err := s.taskStore.LoadTasks()
 	if err != nil {
+		s.mu.Unlock()
 		s.logger.Errorf("Poll: failed to load tasks: %v", err)
 		return
 	}
 
-	s.mu.Lock()
 	// Merge fresh DB state into the in-memory map, preserving runtime-only fields
 	newTasks := make(map[string]*model.Task, len(tasks))
 	for _, t := range tasks {
 		if existing, ok := s.tasks[t.ID]; ok {
-			if t.RunAt != nil && t.FiredAt == nil && existing.FiredAt != nil {
-				// A manual run claimed this one-shot after LoadTasks read it.
-				newTasks[t.ID] = existing
-				continue
-			}
 			// Preserve runtime-only state (not stored in DB)
 			t.Status = existing.Status
 			t.LastRun = existing.LastRun
